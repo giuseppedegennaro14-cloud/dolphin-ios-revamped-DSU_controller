@@ -30,8 +30,6 @@ typedef NS_ENUM(NSInteger, DSURow) {
   [super viewDidLoad];
 
   self.title = @"Remote Controller (DSU)";
-  [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"Cell"];
-
   _enabledSwitch = [[UISwitch alloc] init];
   [_enabledSwitch addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
 
