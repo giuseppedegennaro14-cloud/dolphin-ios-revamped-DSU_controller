@@ -22,8 +22,6 @@ static NSString* const kCellReuseIdentifier = @"ControllersSkinsCell";
 
   self.title = @"Controller Skins";
 
-  [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:kCellReuseIdentifier];
-
   UIAction* importAction = [UIAction actionWithTitle:@"Import Skin Folder..."
                                                 image:[UIImage systemImageNamed:@"square.and.arrow.down"]
                                            identifier:nil
