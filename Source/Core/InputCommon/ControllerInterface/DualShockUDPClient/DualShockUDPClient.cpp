@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <fstream>
+#include <mutex>
+#include <string_view>
 #include <tuple>
 
 #include <SFML/Network/SocketSelector.hpp>
@@ -13,6 +16,7 @@
 #include <fmt/format.h>
 
 #include "Common/Config/Config.h"
+#include "Common/FileUtil.h"
 #include "Common/Flag.h"
 #include "Common/Logging/Log.h"
 #include "Common/MathUtil.h"
@@ -42,6 +46,114 @@ const Config::Info<bool> SERVERS_ENABLED{{Config::System::DualShockUDPClient, "S
 
 // Clock type used for querying timeframes
 using SteadyClock = std::chrono::steady_clock;
+
+namespace
+{
+class DSURawDiagnosticLog
+{
+public:
+  enum class RowType
+  {
+    Initial,
+    ButtonEvent,
+    PeriodicSample
+  };
+
+  void Write(std::string_view line, RowType row_type)
+  {
+    std::lock_guard lock(m_mutex);
+
+    if (m_rows >= MAX_ROWS)
+    {
+      if (m_file.is_open())
+        m_file.close();
+      return;
+    }
+
+    if (row_type == RowType::PeriodicSample && m_periodic_samples >= MAX_PERIODIC_SAMPLES)
+      return;
+
+    if (!m_file.is_open())
+    {
+      const auto now = SteadyClock::now();
+      if (now < m_next_open_attempt)
+        return;
+
+      m_next_open_attempt = now + OPEN_RETRY_INTERVAL;
+      const std::string user_directory = File::GetUserPath(D_USER_IDX);
+      if (!File::CreateDirs(user_directory))
+      {
+        ERROR_LOG_FMT(CONTROLLERINTERFACE,
+                      "DSU diagnostic: could not create user directory '{}'", user_directory);
+        return;
+      }
+
+      m_file.clear();
+      const auto open_mode = m_has_opened_file ? (std::ios::out | std::ios::app) :
+                                                 (std::ios::out | std::ios::trunc);
+      File::OpenFStream(m_file, user_directory + "dsu_raw.log", open_mode);
+      if (!m_file.is_open())
+      {
+        ERROR_LOG_FMT(CONTROLLERINTERFACE, "DSU diagnostic: could not open dsu_raw.log");
+        return;
+      }
+      m_has_opened_file = true;
+    }
+
+    m_file << fmt::format("row={} {}", m_rows + 1, line) << '\n';
+    if (!m_file)
+    {
+      ERROR_LOG_FMT(CONTROLLERINTERFACE, "DSU diagnostic: write to dsu_raw.log failed");
+      m_file.close();
+      m_next_open_attempt = SteadyClock::now() + OPEN_RETRY_INTERVAL;
+      return;
+    }
+
+    ++m_rows;
+    if (row_type == RowType::PeriodicSample)
+      ++m_periodic_samples;
+
+    m_file.flush();
+    if (!m_file)
+    {
+      ERROR_LOG_FMT(CONTROLLERINTERFACE, "DSU diagnostic: flush of dsu_raw.log failed");
+      m_file.close();
+      m_next_open_attempt = SteadyClock::now() + OPEN_RETRY_INTERVAL;
+      return;
+    }
+
+    if (m_rows == MAX_ROWS)
+      m_file.close();
+  }
+
+  ~DSURawDiagnosticLog()
+  {
+    if (m_file.is_open())
+    {
+      m_file.flush();
+      m_file.close();
+    }
+  }
+
+private:
+  static constexpr unsigned int MAX_ROWS = 300;
+  static constexpr unsigned int MAX_PERIODIC_SAMPLES = 50;
+  static constexpr auto OPEN_RETRY_INTERVAL = std::chrono::seconds{5};
+
+  std::mutex m_mutex;
+  std::ofstream m_file;
+  unsigned int m_rows = 0;
+  unsigned int m_periodic_samples = 0;
+  SteadyClock::time_point m_next_open_attempt = SteadyClock::time_point::min();
+  bool m_has_opened_file = false;
+};
+
+DSURawDiagnosticLog& GetDSURawDiagnosticLog()
+{
+  static DSURawDiagnosticLog log;
+  return log;
+}
+}  // namespace
 
 class Device final : public Core::Device
 {
@@ -143,7 +255,9 @@ private:
   const int m_index;
   sf::UdpSocket m_socket;
   SteadyClock::time_point m_next_reregister = SteadyClock::time_point::min();
+  SteadyClock::time_point m_next_diagnostic_sample = SteadyClock::time_point::min();
   Proto::MessageType::PadDataResponse m_pad_data{};
+  bool m_has_diagnostic_sample = false;
   Proto::Touch m_prev_touch{};
   bool m_prev_touch_valid = false;
   int m_touch_x = 0;
@@ -643,7 +757,83 @@ Core::DeviceRemoval Device::UpdateInput()
   {
     if (auto pad_data = msg.CheckAndCastTo<Proto::MessageType::PadDataResponse>())
     {
+      const auto& next = *pad_data;
+      const auto is_pressed = [](u8 value) { return value != 0; };
+      const bool button_changed =
+          m_pad_data.button_states1 != next.button_states1 ||
+          m_pad_data.button_states2 != next.button_states2 ||
+          m_pad_data.button_ps != next.button_ps ||
+          m_pad_data.button_touch != next.button_touch ||
+          is_pressed(m_pad_data.button_dpad_left_analog) !=
+              is_pressed(next.button_dpad_left_analog) ||
+          is_pressed(m_pad_data.button_dpad_down_analog) !=
+              is_pressed(next.button_dpad_down_analog) ||
+          is_pressed(m_pad_data.button_dpad_right_analog) !=
+              is_pressed(next.button_dpad_right_analog) ||
+          is_pressed(m_pad_data.button_dpad_up_analog) !=
+              is_pressed(next.button_dpad_up_analog) ||
+          is_pressed(m_pad_data.button_cross_analog) != is_pressed(next.button_cross_analog) ||
+          is_pressed(m_pad_data.button_circle_analog) != is_pressed(next.button_circle_analog) ||
+          is_pressed(m_pad_data.button_square_analog) != is_pressed(next.button_square_analog) ||
+          is_pressed(m_pad_data.button_triangle_analog) !=
+              is_pressed(next.button_triangle_analog) ||
+          is_pressed(m_pad_data.button_l1_analog) != is_pressed(next.button_l1_analog) ||
+          is_pressed(m_pad_data.button_r1_analog) != is_pressed(next.button_r1_analog) ||
+          is_pressed(m_pad_data.trigger_l2) != is_pressed(next.trigger_l2) ||
+          is_pressed(m_pad_data.trigger_r2) != is_pressed(next.trigger_r2);
+      const bool is_initial_sample = !m_has_diagnostic_sample;
+      const auto diagnostic_now = SteadyClock::now();
+      const bool periodic_sample_due = diagnostic_now >= m_next_diagnostic_sample;
+      if (periodic_sample_due)
+        m_next_diagnostic_sample = diagnostic_now + std::chrono::seconds(1);
+
       m_pad_data = *pad_data;
+
+      if (is_initial_sample || button_changed || periodic_sample_due)
+      {
+        DSURawDiagnosticLog::RowType row_type;
+        const char* row_type_name;
+        if (is_initial_sample)
+        {
+          row_type = DSURawDiagnosticLog::RowType::Initial;
+          row_type_name = "initial";
+        }
+        else if (button_changed)
+        {
+          row_type = DSURawDiagnosticLog::RowType::ButtonEvent;
+          row_type_name = "button_event";
+        }
+        else
+        {
+          row_type = DSURawDiagnosticLog::RowType::PeriodicSample;
+          row_type_name = "sample";
+        }
+
+        const auto& data = m_pad_data;
+        GetDSURawDiagnosticLog().Write(
+            fmt::format(
+                "type={} device={} index={} states1=0x{:02X} states2=0x{:02X} ps={} touch={} "
+                "dpad(L/D/R/U)={}/{}/{}/{} face(Cross/Circle/Square/Triangle)={}/{}/{}/{} "
+                "shoulders(L1/R1)={}/{} triggers(L2/R2)={}/{} "
+                "gyro(pitch/roll/yaw)={:.3f}/{:.3f}/{:.3f}",
+                row_type_name, m_name, m_index, static_cast<unsigned>(data.button_states1),
+                static_cast<unsigned>(data.button_states2), static_cast<unsigned>(data.button_ps),
+                static_cast<unsigned>(data.button_touch),
+                static_cast<unsigned>(data.button_dpad_left_analog),
+                static_cast<unsigned>(data.button_dpad_down_analog),
+                static_cast<unsigned>(data.button_dpad_right_analog),
+                static_cast<unsigned>(data.button_dpad_up_analog),
+                static_cast<unsigned>(data.button_cross_analog),
+                static_cast<unsigned>(data.button_circle_analog),
+                static_cast<unsigned>(data.button_square_analog),
+                static_cast<unsigned>(data.button_triangle_analog),
+                static_cast<unsigned>(data.button_l1_analog),
+                static_cast<unsigned>(data.button_r1_analog),
+                static_cast<unsigned>(data.trigger_l2), static_cast<unsigned>(data.trigger_r2),
+                data.gyro_pitch_deg_s, data.gyro_roll_deg_s, data.gyro_yaw_deg_s),
+            row_type);
+      }
+      m_has_diagnostic_sample = true;
 
       // Update touch pad relative coordinates
       if (m_pad_data.touch1.id != m_prev_touch.id)
